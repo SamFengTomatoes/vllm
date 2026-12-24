@@ -129,6 +129,13 @@ class MoMEPages(nn.Module, MambaBase):
 class OpenPanguPagedMLA(PluggableLayer):
     """Device implementation consumes latent, rotary and index cache planes."""
 
+    def prepare_rotary(self, positions, theta, dim, interleaved, max_len):
+        """Return raw phase when max_len is None, otherwise allow device RoPE."""
+        freq = theta ** (
+            -torch.arange(0, dim, 2, device=positions.device).float() / dim
+        )
+        return positions[:, None, None].float() * freq, _rotate
+
     def forward(self, layer, *args):
         raise NotImplementedError(
             "Paged OpenPangu MLA requires a device implementation"
@@ -186,6 +193,7 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         self.decode_width = getattr(config, "uniform_decode_query_len", 1)
         self.conv = OpenPanguSlotConv()
         self.paged_mla = OpenPanguPagedMLA()
+        self.max_model_len = getattr(config.model_config, "max_model_len", None)
         self.kv_cache = ()
         config.compilation_config.static_forward_context[prefix] = self
         h = cfg.hidden_size
@@ -346,14 +354,21 @@ class FlashMLA(nn.Module, AttentionLayerBase):
 
         d, r = cfg.qk_nope_head_dim, cfg.qk_rope_head_dim
         theta = getattr(cfg, "rope_theta", None) or cfg.rope_parameters["rope_theta"]
-        freq = theta ** (-torch.arange(0, r, 2, device=x.device).float() / r)
-        phase = positions[:, None, None].float() * freq
+        # Two-plane reference attention slices the raw phase for each chunk.
+        # Only the paged backend can substitute its native rotary payload.
+        phase, rotate = self.paged_mla.prepare_rotary(
+            positions,
+            theta,
+            r,
+            cfg.rope_interleave,
+            self.max_model_len if paged else None,
+        )
         q = self.q_a_layernorm(conv(0, self.qa_conv, self.q_a_proj(x)))
         qn, qr = self.q_b_proj(q)[0].view(-1, self.n, d + r).split((d, r), -1)
-        qr = _rotate(qr, phase, cfg.rope_interleave)
+        qr = rotate(qr, phase, cfg.rope_interleave)
         kv, kr = self.kv_a_proj_with_mqa(x).split((cfg.kv_lora_rank, r), -1)
         kv = self.kv_a_layernorm(conv(1, self.compresskv_conv, kv))
-        kr = _rotate(kr.unsqueeze(1), phase, cfg.rope_interleave).squeeze(1)
+        kr = rotate(kr.unsqueeze(1), phase, cfg.rope_interleave).squeeze(1)
         if paged:
             attended = self.paged_mla(
                 self, m, x, positions, q, qn, qr, kv, kr, phase, graph
