@@ -5,9 +5,12 @@ import torch
 import torch.nn.functional as F
 
 from vllm.model_executor.layers.openpangu_v2 import (
+    OpenPanguIndexer,
     OpenPanguMHC,
     OpenPanguMoME,
+    OpenPanguReferenceDecoderLayer,
     OpenPanguReferenceMLA,
+    OpenPanguReferenceMoE,
 )
 from vllm.transformers_utils.configs.openpangu_v2 import OpenPanguV2Config
 
@@ -18,6 +21,15 @@ def _config():
         dsa_layers=[0],
         swa_layers=[1],
         sliding_window_list=[4],
+        first_k_dense_replace=1,
+        intermediate_size=32,
+        moe_intermediate_size=8,
+        num_experts_per_tok=2,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        norm_topk_prob=True,
+        routed_scaling_factor=2.5,
+        block_post_layernorm_idx=[0],
         hidden_size=16,
         q_lora_rank=8,
         kv_lora_rank=8,
@@ -96,3 +108,51 @@ def test_attention_chunk_decode_parity(layer, interleaved):
     # Changing later positions must not affect a shared prefix.
     other, _ = attn(torch.cat((x[:5], -x[5:])))
     torch.testing.assert_close(whole[:5], other[:5])
+
+
+@torch.no_grad()
+def test_tied_sparse_scores():
+    cfg = _config()
+    idx = OpenPanguIndexer(cfg)
+    idx.weights_proj.weight.zero_()
+    mask = torch.ones(7, 7, dtype=torch.bool).tril()
+    _, selected = idx(
+        torch.randn(7, 16), torch.randn(7, 8), torch.zeros(7, 1, 2), None, mask
+    )
+    mask[:, 3:] = False
+    torch.testing.assert_close(selected, mask)
+
+
+@torch.no_grad()
+def test_router_bias_selects_but_does_not_weight():
+    cfg = _config()
+    moe = OpenPanguReferenceMoE(cfg)
+    moe.gate.weight.zero_()
+    moe.gate.weight[0, 0] = 1.0
+    moe.e_score_correction_bias.copy_(torch.tensor([0.0, -1.0, 2.0, 3.0]))
+    x = torch.ones(2, 16)
+    ids, weights = moe.route(x)
+    torch.testing.assert_close(ids, torch.tensor([[3, 2], [3, 2]]))
+    torch.testing.assert_close(weights, torch.full((2, 2), 1.25))
+    expected = moe.shared_experts(x) + 1.25 * (moe.experts[3](x) + moe.experts[2](x))
+    torch.testing.assert_close(moe(x, x), expected)
+
+
+@torch.no_grad()
+def test_decoder_prefill_and_decode():
+    torch.manual_seed(17)
+    cfg = _config()
+    layers = [OpenPanguReferenceDecoderLayer(cfg, i) for i in range(2)]
+    for layer in layers:
+        for p in layer.parameters():
+            p.normal_(0, 0.2)
+    x = torch.randn(11, 4, 16)
+    x0, _ = layers[0](x)
+    expected, _ = layers[1](x0)
+    states = [None, None]
+    outputs = []
+    for part in x.split([6, 4, 1]):
+        for i, layer in enumerate(layers):
+            part, states[i] = layer(part, states[i])
+        outputs.append(part)
+    torch.testing.assert_close(torch.cat(outputs), expected)

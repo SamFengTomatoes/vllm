@@ -151,8 +151,14 @@ class OpenPanguIndexer(nn.Module):
             query = rotate_first(self.wq_b(q).view(-1, self.heads, self.dim))
             scores = (query.float() @ k.float().T).relu()
             scores = (scores * self.weights_proj(x).float().unsqueeze(-1)).sum(1)
-            selected = scores.masked_fill(~mask, -torch.inf).topk(self.topk).indices
-            mask = mask & torch.zeros_like(mask).scatter_(1, selected, True)
+            # ReLU often ties scores at zero. Use the threshold only, then
+            # prefer earlier positions so masked future tokens cannot break ties.
+            scores = scores.masked_fill(~mask, -torch.inf)
+            cutoff = scores.topk(self.topk).values[:, -1:]
+            above = scores > cutoff
+            tied = scores == cutoff
+            remaining = self.topk - above.sum(1, keepdim=True)
+            mask = mask & (above | (tied & (tied.cumsum(1) <= remaining)))
         return k, mask
 
 
@@ -236,3 +242,101 @@ class OpenPanguReferenceMLA(nn.Module):
             first = max(0, len(kv) - self.window + 1)
             kv, kr = kv[first:].clone(), kr[first:].clone()
         return self.o_proj(out), OpenPanguState(end, qt, kt, ot, kv, kr, index_key)
+
+
+class OpenPanguReferenceMLP(nn.Module):
+    def __init__(self, hidden: int, intermediate: int):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden, intermediate, bias=False)
+        self.up_proj = nn.Linear(hidden, intermediate, bias=False)
+        self.down_proj = nn.Linear(intermediate, hidden, bias=False)
+
+    def forward(self, x):
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class OpenPanguReferenceMoE(nn.Module):
+    """Unpacked experts for per-layer calibration, with checkpoint tensor names."""
+
+    def __init__(self, cfg: OpenPanguV2Config):
+        super().__init__()
+        h, d = cfg.hidden_size, cfg.moe_intermediate_size
+        self.topk = cfg.num_experts_per_tok
+        self.scale = cfg.routed_scaling_factor
+        self.renormalize = cfg.norm_topk_prob
+        self.gate = nn.Linear(h, cfg.n_routed_experts, bias=False, dtype=torch.float32)
+        self.e_score_correction_bias = nn.Parameter(
+            torch.empty(cfg.n_routed_experts, dtype=torch.float32)
+        )
+        self.shared_experts = OpenPanguReferenceMLP(h, d * cfg.n_shared_experts)
+        self.experts = nn.ModuleList(
+            OpenPanguReferenceMLP(h, d) for _ in range(cfg.n_routed_experts)
+        )
+
+    def route(self, router_input):
+        scores = F.linear(router_input.float(), self.gate.weight.float()).sigmoid()
+        # Bias influences expert choice but must not enter the output weights.
+        ids = (scores + self.e_score_correction_bias).topk(self.topk).indices
+        weights = scores.gather(1, ids)
+        if self.renormalize:
+            weights = weights / weights.sum(1, keepdim=True).clamp_min(1e-20)
+        return ids, weights * self.scale
+
+    def forward(self, x, router_input):
+        ids, weights = self.route(router_input)
+        result = torch.zeros_like(x, dtype=torch.float32)
+        # Group on the host once. This path intentionally avoids launching
+        # kernels for experts with no calibration tokens.
+        assignments = ids.cpu()
+        for expert in assignments.unique().tolist():
+            tokens, slots = (assignments == expert).nonzero(as_tuple=True)
+            tokens, slots = tokens.to(x.device), slots.to(x.device)
+            values = self.experts[expert](x.index_select(0, tokens))
+            weighted = values.float() * weights[tokens, slots].unsqueeze(1)
+            result.index_add_(0, tokens, weighted)
+        return (self.shared_experts(x).float() + result).to(x.dtype)
+
+
+class OpenPanguReferenceDecoderLayer(nn.Module):
+    """One Flash decoder block with explicit state and unmerged HF weights."""
+
+    def __init__(self, cfg: OpenPanguV2Config, layer_idx: int):
+        super().__init__()
+        h, eps = cfg.hidden_size, cfg.rms_norm_eps
+        self.attn_mhc_module = OpenPanguMHC(cfg)
+        self.input_layernorm = nn.RMSNorm(h, eps=eps)
+        self.self_attn = OpenPanguReferenceMLA(cfg, layer_idx)
+        self.post_attention_layernorm = nn.RMSNorm(h, eps=eps)
+        self.mlp_mhc_module = OpenPanguMHC(cfg)
+        self.pre_mlp_layernorm = nn.RMSNorm(h, eps=eps)
+        self.mlp = (
+            OpenPanguReferenceMLP(h, cfg.intermediate_size)
+            if layer_idx < cfg.first_k_dense_replace
+            else OpenPanguReferenceMoE(cfg)
+        )
+        self.post_mlp_layernorm = nn.RMSNorm(h, eps=eps)
+        self.block_post_layernorm = (
+            nn.RMSNorm(h * cfg.mhc_num_stream, eps=eps)
+            if layer_idx in cfg.block_post_layernorm_idx
+            else None
+        )
+
+    def forward(self, streams: torch.Tensor, state: OpenPanguState | None = None):
+        x, post, mix = self.attn_mhc_module(streams)
+        out, state = self.self_attn(self.input_layernorm(x), state)
+        streams = OpenPanguMHC.expand(
+            streams, self.post_attention_layernorm(out), post, mix
+        )
+        x, post, mix = self.mlp_mhc_module(streams)
+        norm = self.pre_mlp_layernorm
+        if isinstance(self.mlp, OpenPanguReferenceMoE):
+            router_input = F.rms_norm(
+                x.float(), norm.normalized_shape, norm.weight.float(), norm.eps
+            )
+            out = self.mlp(norm(x), router_input)
+        else:
+            out = self.mlp(norm(x))
+        streams = OpenPanguMHC.expand(streams, self.post_mlp_layernorm(out), post, mix)
+        if self.block_post_layernorm is not None:
+            streams = self.block_post_layernorm(streams.flatten(1)).view_as(streams)
+        return streams, state
