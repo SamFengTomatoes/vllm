@@ -420,12 +420,14 @@ class FlashBlock(nn.Module):
     def forward(self, streams, positions):
         x, post, mix = self.attn_mhc_module(streams)
         y = self.self_attn(self.input_layernorm(x), positions)
-        streams = OpenPanguMHC.expand(
+        streams = self.attn_mhc_module.expand(
             streams, self.post_attention_layernorm(y), post, mix
         )
         x, post, mix = self.mlp_mhc_module(streams)
         y = self.mlp(self.pre_mlp_layernorm(x))
-        streams = OpenPanguMHC.expand(streams, self.post_mlp_layernorm(y), post, mix)
+        streams = self.mlp_mhc_module.expand(
+            streams, self.post_mlp_layernorm(y), post, mix
+        )
         if self.block_post_layernorm is not None:
             streams = self.block_post_layernorm(streams.flatten(1)).view_as(streams)
         return streams
