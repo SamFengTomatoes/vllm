@@ -56,6 +56,7 @@ MTPModelTypes = Literal[
     "mtp",
     "kimi_k3_mtp",
     "pangu_ultra_moe_mtp",
+    "openpangu_v2_mtp",
     "step3p5_mtp",
     "hy_v3_mtp",
     "hy_v4_mtp",
@@ -691,6 +692,14 @@ class SpeculativeConfig:
             if not is_v41:
                 overrides["architectures"] = ["DeepSeekV4MTPModel"]
             hf_config.update(overrides)
+        if hf_config.model_type in ("openpangu_v2", "openpangu_v2_mtp"):
+            hf_config.model_type = "openpangu_v2_mtp"
+            hf_config.update(
+                {
+                    "n_predict": hf_config.num_nextn_predict_layers,
+                    "architectures": ["OpenPanguV2MTPModel"],
+                }
+            )
         if hf_config.model_type in ("pangu_ultra_moe"):
             hf_config.model_type = "pangu_ultra_moe_mtp"
         if hf_config.model_type == "pangu_ultra_moe_mtp":
@@ -1356,7 +1365,7 @@ class SpeculativeConfig:
                     if (
                         self.num_speculative_tokens > 1
                         and self.draft_model_config.hf_config.model_type
-                        not in ("step3p5_mtp", "inkling_mtp")
+                        not in ("step3p5_mtp", "inkling_mtp", "openpangu_v2_mtp")
                     ):
                         logger.warning(
                             "Enabling num_speculative_tokens > 1 will run "

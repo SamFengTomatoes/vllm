@@ -246,3 +246,45 @@ def test_graph_keeps_live_slot_view():
     slots = builder.build(0, SimpleNamespace(block_table_tensor=table))
     table[:, 0] = torch.tensor([4, 1, 5])
     assert slots.tolist() == [4, 1, 5]
+
+
+def test_mtp_window():
+    from types import SimpleNamespace
+
+    from vllm.model_executor.models.openpangu_v2 import (
+        MoMEMetadataBuilder,
+        _state_shapes,
+    )
+    from vllm.v1.attention.backend import AttentionCGSupport
+
+    cfg = SimpleNamespace(
+        uniform_decode_query_len=4,
+        additional_config={"openpangu_paged_mla": True},
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                q_lora_rank=1024,
+                kv_lora_rank=512,
+                num_attention_heads=48,
+                v_head_dim=128,
+            )
+        ),
+    )
+    assert _state_shapes(cfg) == ((6, 1024), (6, 512), (6, 3072))
+    assert (
+        MoMEMetadataBuilder.get_cudagraph_support(cfg, None)
+        == AttentionCGSupport.UNIFORM_BATCH
+    )
+
+
+def test_mtp_three_distinct_layers():
+    from vllm.model_executor.models.openpangu_v2_mtp import FlashPredictor
+
+    p = FlashPredictor.__new__(FlashPredictor)
+    torch.nn.Module.__init__(p)
+    p.mtp_start_layer_idx = 46
+    p.num_mtp_layers = 3
+    p.layers = torch.nn.ModuleDict({str(i): torch.nn.Identity() for i in range(46, 49)})
+    assert [p.layer(i) for i in range(3)] == list(p.layers.values())
+    weights = [(f"layers.{i}.enorm.weight", i) for i in range(50)]
+    assert list(p._filter_spec_layers(iter(weights))) == weights[46:49]

@@ -44,10 +44,15 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 def _state_shapes(config):
     cfg = config.model_config.hf_text_config
     tp = config.parallel_config.tensor_parallel_size
+    width = getattr(config, "uniform_decode_query_len", 1)
+    if width not in (1, 4):
+        raise ValueError("OpenPangu Flash requires zero or three speculative tokens")
+    # Keep two raw convolution inputs plus the whole uncommitted verify step.
+    rows = 6 if width == 4 else 2
     return (
-        (2, cfg.q_lora_rank),
-        (2, cfg.kv_lora_rank),
-        (2, cfg.num_attention_heads * cfg.v_head_dim // tp),
+        (rows, cfg.q_lora_rank),
+        (rows, cfg.kv_lora_rank),
+        (rows, cfg.num_attention_heads * cfg.v_head_dim // tp),
     )
 
 
@@ -56,6 +61,8 @@ class MoMEMetadataBuilder(AttentionMetadataBuilder):
     def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
         extra = vllm_config.additional_config or {}
         if extra.get("openpangu_paged_mla", False):
+            if getattr(vllm_config, "uniform_decode_query_len", 1) == 4:
+                return AttentionCGSupport.UNIFORM_BATCH
             return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
         return AttentionCGSupport.NEVER
 
@@ -69,7 +76,7 @@ class MoMEMetadataBuilder(AttentionMetadataBuilder):
     def build(
         self, common_prefix_len, common_attn_metadata, fast_build=False, **kwargs
     ):
-        # No prefix caching: exactly one scheduler-owned state block per request.
+        # Speculative rows live inside the same physical state page.
         # Keep the persistent block-table view. A copy made outside a captured
         # graph would leave the first batch's slot numbers frozen on replay.
         return common_attn_metadata.block_table_tensor[:, 0]
@@ -109,7 +116,7 @@ class MoMEPages(nn.Module, MambaBase):
         size = vllm_config.cache_config.block_size * width * self.dtype.itemsize
         if size < spec.real_page_size_bytes:
             raise ValueError("Increase block size to fit the MoME state")
-        return replace(spec, page_size_padded=size)
+        return replace(spec, page_size_padded=size, num_speculative_blocks=0)
 
     def get_state_shape(self):
         return self.shapes
@@ -175,6 +182,7 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         self.backend = get_attn_backend(128, self.dtype, "auto", use_mla=False)
         self.window = cfg.window_for_layer(idx)
         self.mome = MoMEPages(config, prefix + ".mome")
+        self.decode_width = getattr(config, "uniform_decode_query_len", 1)
         self.conv = OpenPanguSlotConv()
         self.paged_mla = OpenPanguPagedMLA()
         self.kv_cache = ()
@@ -299,7 +307,10 @@ class FlashMLA(nn.Module, AttentionLayerBase):
             raise RuntimeError("Full decode requires the paged OpenPangu backend")
         # During decode, never consult CPU length lists in the captured graph.
         if graph:
-            count = batch = len(x)
+            count = len(x)
+            batch = count // self.decode_width
+            if batch * self.decode_width != count:
+                raise ValueError("Incomplete uniform verification batch")
             offsets = None
         else:
             ends = m.actual_seq_lengths_q
@@ -311,12 +322,23 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         positions = positions[:count]
         slots = meta[self.mome.prefix][:batch].int().contiguous()
         if graph:
-            positions = torch.where(slots > 0, positions, 0)
-            flags = (positions > 0).int()
+            pos = positions.view(batch, self.decode_width)
+            positions = torch.where(slots[:, None] > 0, pos, 0).reshape(-1)
+            flags = (positions[:: self.decode_width] > 0).int()
         else:
             flags = (positions[offsets[:-1].long()] > 0).int()
 
         def conv(i, op, t):
+            if self.decode_width > 1:
+                return self.conv(
+                    op,
+                    t.contiguous(),
+                    self.mome.kv_cache[i],
+                    offsets,
+                    slots,
+                    flags,
+                    positions=positions,
+                )
             return self.conv(
                 op, t.contiguous(), self.mome.kv_cache[i], offsets, slots, flags
             )
