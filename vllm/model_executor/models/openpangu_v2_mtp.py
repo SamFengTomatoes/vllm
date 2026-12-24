@@ -7,6 +7,7 @@ from copy import copy
 import torch
 from torch import nn
 
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -24,7 +25,7 @@ class FlashPredictionLayer(nn.Module):
         h = cfg.hidden_size
 
         def norm():
-            return nn.RMSNorm(h, eps=cfg.rms_norm_eps)
+            return RMSNorm(h, eps=cfg.rms_norm_eps)
 
         self.embed_tokens = VocabParallelEmbedding(
             cfg.vocab_size, h, prefix=prefix + ".embed_tokens"

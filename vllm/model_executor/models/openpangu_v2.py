@@ -13,6 +13,7 @@ from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.abstract import MambaBase
@@ -203,7 +204,7 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         self.half = (k + r + cfg.index_head_dim) // 2
         self.indexer = OpenPanguIndexer(cfg) if self.window is None else None
         self.q_a_proj = nn.Linear(h, cfg.q_lora_rank, bias=False)
-        self.q_a_layernorm = nn.RMSNorm(cfg.q_lora_rank, eps=cfg.rms_norm_eps)
+        self.q_a_layernorm = RMSNorm(cfg.q_lora_rank, eps=cfg.rms_norm_eps)
         self.q_b_proj = ColumnParallelLinear(
             cfg.q_lora_rank,
             n * (d + r),
@@ -212,7 +213,7 @@ class FlashMLA(nn.Module, AttentionLayerBase):
             prefix=prefix + ".q_b_proj",
         )
         self.kv_a_proj_with_mqa = nn.Linear(h, k + r, bias=False)
-        self.kv_a_layernorm = nn.RMSNorm(k, eps=cfg.rms_norm_eps)
+        self.kv_a_layernorm = RMSNorm(k, eps=cfg.rms_norm_eps)
         self.kv_b_proj = nn.Linear(k, self.n * (d + v), bias=False)
         self.kv_b_proj.weight.weight_loader = _shard_rows
         self.o_proj = RowParallelLinear(
@@ -394,12 +395,12 @@ class FlashBlock(nn.Module):
         h, eps = cfg.hidden_size, cfg.rms_norm_eps
         self.attn_mhc_module = OpenPanguBlockMHC(cfg)
         self.mlp_mhc_module = OpenPanguBlockMHC(cfg)
-        self.input_layernorm = nn.RMSNorm(h, eps=eps)
-        self.post_attention_layernorm = nn.RMSNorm(h, eps=eps)
-        self.pre_mlp_layernorm = nn.RMSNorm(h, eps=eps)
-        self.post_mlp_layernorm = nn.RMSNorm(h, eps=eps)
+        self.input_layernorm = RMSNorm(h, eps=eps)
+        self.post_attention_layernorm = RMSNorm(h, eps=eps)
+        self.pre_mlp_layernorm = RMSNorm(h, eps=eps)
+        self.post_mlp_layernorm = RMSNorm(h, eps=eps)
         self.block_post_layernorm = (
-            nn.RMSNorm(h * cfg.mhc_num_stream, eps=eps)
+            RMSNorm(h * cfg.mhc_num_stream, eps=eps)
             if idx in cfg.block_post_layernorm_idx
             else None
         )
@@ -450,7 +451,7 @@ class FlashBackbone(nn.Module):
             for i in range(cfg.num_hidden_layers)
         )
         self.merge_mhc_module = OpenPanguMHC(cfg, merge=True)
-        self.norm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
 
     def forward(self, x, positions):
         streams = x.unsqueeze(1).expand(-1, self.config.mhc_num_stream, -1)
