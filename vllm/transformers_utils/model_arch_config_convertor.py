@@ -330,6 +330,7 @@ class ModelArchConfigConvertorBase:
             "kimi_linear",
             "longcat_flash",
             "longcat_flash_ngram",
+            "openpangu_v2",
             "pangu_ultra_moe",
             "pangu_ultra_moe_mtp",
             "bailing_hybrid",
