@@ -324,13 +324,17 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         return self.o_proj(F.pad(out, (0, 0, 0, pad)))[0]
 
 
+class OpenPanguBlockMHC(OpenPanguMHC, PluggableLayer):
+    """Backend hook for block mixers only. Keep the final merge independent."""
+
+
 class FlashBlock(nn.Module):
     def __init__(self, config, idx, prefix):
         super().__init__()
         cfg = config.model_config.hf_text_config
         h, eps = cfg.hidden_size, cfg.rms_norm_eps
-        self.attn_mhc_module = OpenPanguMHC(cfg)
-        self.mlp_mhc_module = OpenPanguMHC(cfg)
+        self.attn_mhc_module = OpenPanguBlockMHC(cfg)
+        self.mlp_mhc_module = OpenPanguBlockMHC(cfg)
         self.input_layernorm = nn.RMSNorm(h, eps=eps)
         self.post_attention_layernorm = nn.RMSNorm(h, eps=eps)
         self.pre_mlp_layernorm = nn.RMSNorm(h, eps=eps)
