@@ -224,3 +224,25 @@ def test_packed_pages_and_reorder(monkeypatch, idx):
                 torch.testing.assert_close(
                     attn.mome.kv_cache[branch][i + 1], getattr(past[i], name)
                 )
+
+
+def test_graph_keeps_live_slot_view():
+    from types import SimpleNamespace
+
+    from vllm.model_executor.models.openpangu_v2 import MoMEMetadataBuilder
+    from vllm.v1.attention.backend import AttentionCGSupport
+
+    cfg = SimpleNamespace(additional_config={})
+    assert (
+        MoMEMetadataBuilder.get_cudagraph_support(cfg, None) == AttentionCGSupport.NEVER
+    )
+    cfg.additional_config["openpangu_paged_mla"] = True
+    assert (
+        MoMEMetadataBuilder.get_cudagraph_support(cfg, None)
+        == AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+    )
+    table = torch.tensor([[2, 0], [4, 0], [0, 0]], dtype=torch.int32)
+    builder = object.__new__(MoMEMetadataBuilder)
+    slots = builder.build(0, SimpleNamespace(block_table_tensor=table))
+    table[:, 0] = torch.tensor([4, 1, 5])
+    assert slots.tolist() == [4, 1, 5]

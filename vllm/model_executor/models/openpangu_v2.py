@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Eager OpenPangu 2.0 Flash with tensor-parallel MLA and distributed MoE."""
+"""OpenPangu 2.0 Flash with tensor-parallel MLA and distributed MoE."""
 
 from dataclasses import replace
 
@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.custom_op import PluggableLayer
@@ -34,7 +34,7 @@ from vllm.model_executor.models.openpangu import (
     OpenPanguMoE,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
-from vllm.v1.attention.backend import AttentionMetadataBuilder
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionBackend
 from vllm.v1.attention.selector import get_attn_backend
@@ -52,6 +52,13 @@ def _state_shapes(config):
 
 
 class MoMEMetadataBuilder(AttentionMetadataBuilder):
+    @classmethod
+    def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
+        extra = vllm_config.additional_config or {}
+        if extra.get("openpangu_paged_mla", False):
+            return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+        return AttentionCGSupport.NEVER
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         if kv_cache_spec.mamba_cache_mode != "none":
@@ -63,9 +70,9 @@ class MoMEMetadataBuilder(AttentionMetadataBuilder):
         self, common_prefix_len, common_attn_metadata, fast_build=False, **kwargs
     ):
         # No prefix caching: exactly one scheduler-owned state block per request.
-        return (
-            common_attn_metadata.block_table_tensor[:, 0].to(torch.int32).contiguous()
-        )
+        # Keep the persistent block-table view. A copy made outside a captured
+        # graph would leave the first batch's slot numbers frozen on replay.
+        return common_attn_metadata.block_table_tensor[:, 0]
 
 
 class MoMEBackend(ShortConvAttentionBackend):
@@ -109,6 +116,15 @@ class MoMEPages(nn.Module, MambaBase):
 
     def get_state_dtype(self):
         return (self.dtype,) * 3
+
+
+class OpenPanguPagedMLA(PluggableLayer):
+    """Device implementation consumes latent, rotary and index cache planes."""
+
+    def forward(self, layer, *args):
+        raise NotImplementedError(
+            "Paged OpenPangu MLA requires a device implementation"
+        )
 
 
 class OpenPanguSlotConv(PluggableLayer):
@@ -160,6 +176,7 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         self.window = cfg.window_for_layer(idx)
         self.mome = MoMEPages(config, prefix + ".mome")
         self.conv = OpenPanguSlotConv()
+        self.paged_mla = OpenPanguPagedMLA()
         self.kv_cache = ()
         config.compilation_config.static_forward_context[prefix] = self
         h = cfg.hidden_size
@@ -269,21 +286,35 @@ class FlashMLA(nn.Module, AttentionLayerBase):
 
     def forward(self, x, positions):
         cfg = self.cfg
-        meta = get_forward_context().attn_metadata
+        context = get_forward_context()
+        meta = context.attn_metadata
         if not meta:
             # Profiling pass has no pages yet. Still run both TP projections.
             q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(x)))[0]
             return self.o_proj(q[:, : self.n * cfg.v_head_dim].contiguous())[0]
         m = meta[self.prefix]
-        ends = m.actual_seq_lengths_q
-        lengths = m.seq_lens_list
-        count = ends[-1]
+        paged = len(self.kv_cache) == 3
+        graph = getattr(context, "cudagraph_runtime_mode", None) == CUDAGraphMode.FULL
+        if graph and not paged:
+            raise RuntimeError("Full decode requires the paged OpenPangu backend")
+        # During decode, never consult CPU length lists in the captured graph.
+        if graph:
+            count = batch = len(x)
+            offsets = None
+        else:
+            ends = m.actual_seq_lengths_q
+            lengths = m.seq_lens_list
+            count, batch = ends[-1], len(ends)
+            offsets = m.query_start_loc[: batch + 1].int()
         pad = len(x) - count
         x = x[:count]
         positions = positions[:count]
-        offsets = m.query_start_loc[: len(ends) + 1].int()
-        slots = meta[self.mome.prefix][: len(ends)]
-        flags = (positions[offsets[:-1].long()] > 0).int()
+        slots = meta[self.mome.prefix][:batch].int().contiguous()
+        if graph:
+            positions = torch.where(slots > 0, positions, 0)
+            flags = (positions > 0).int()
+        else:
+            flags = (positions[offsets[:-1].long()] > 0).int()
 
         def conv(i, op, t):
             return self.conv(
@@ -300,6 +331,12 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         kv, kr = self.kv_a_proj_with_mqa(x).split((cfg.kv_lora_rank, r), -1)
         kv = self.kv_a_layernorm(conv(1, self.compresskv_conv, kv))
         kr = _rotate(kr.unsqueeze(1), phase, cfg.rope_interleave).squeeze(1)
+        if paged:
+            attended = self.paged_mla(
+                self, m, x, positions, q, qn, qr, kv, kr, phase, graph
+            )
+            out = conv(2, self.o_conv, attended)
+            return self.o_proj(F.pad(out, (0, 0, 0, pad)))[0]
         outputs = []
         begin = 0
         for i, end in enumerate(ends):
