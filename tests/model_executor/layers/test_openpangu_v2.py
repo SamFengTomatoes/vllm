@@ -156,3 +156,68 @@ def test_decoder_prefill_and_decode():
             part, states[i] = layer(part, states[i])
         outputs.append(part)
     torch.testing.assert_close(torch.cat(outputs), expected)
+
+
+@pytest.mark.parametrize("idx", [0, 1])
+@torch.no_grad()
+def test_packed_pages_and_reorder(monkeypatch, idx):
+    from types import SimpleNamespace
+
+    import vllm.model_executor.models.openpangu_v2 as model
+
+    class Projection(torch.nn.Linear):
+        def __init__(self, in_dim, out_dim, **kwargs):
+            super().__init__(in_dim, out_dim, bias=False)
+
+        def forward(self, x):
+            return super().forward(x), None
+
+    monkeypatch.setattr(model, "ColumnParallelLinear", Projection)
+    monkeypatch.setattr(model, "RowParallelLinear", Projection)
+    cfg = _config()
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=cfg, dtype=torch.float32),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        quant_config=None,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    torch.manual_seed(7)
+    ref = OpenPanguReferenceMLA(cfg, idx)
+    for p in ref.parameters():
+        p.normal_(0, 0.2)
+    attn = model.FlashMLA(config, idx, "attn")
+    attn.load_state_dict(ref.state_dict(), strict=True)
+    attn.kv_cache = tuple(torch.zeros(9, 4, 1, attn.half) for _ in range(2))
+    attn.mome.kv_cache = tuple(
+        torch.full((4, *shape), 100.0) for shape in attn.mome.get_state_shape()
+    )
+    context = SimpleNamespace()
+    monkeypatch.setattr(model, "get_forward_context", lambda: context)
+    tables = torch.tensor([[4, 1, 7, 2], [8, 3, 5, 6]])
+    past = [None, None]
+    lengths = [0, 0]
+    for order, sizes in [([0, 1], [6, 4]), ([1, 0], [3, 2]), ([1, 0], [1, 1])]:
+        x = torch.randn(sum(sizes), cfg.hidden_size)
+        positions, outputs = [], []
+        for i, chunk in zip(order, x.split(sizes)):
+            positions.append(torch.arange(len(chunk)) + lengths[i])
+            out, past[i] = ref(chunk, past[i])
+            lengths[i] += len(chunk)
+            outputs.append(out)
+        offsets = torch.tensor([0, *sizes]).cumsum(0)
+        context.attn_metadata = {
+            "attn": SimpleNamespace(
+                actual_seq_lengths_q=offsets[1:].tolist(),
+                query_start_loc=offsets,
+                seq_lens_list=[lengths[i] for i in order],
+                block_tables=tables[order],
+            ),
+            "attn.mome": torch.tensor(order) + 1,
+        }
+        actual = attn(x, torch.cat(positions))
+        torch.testing.assert_close(actual, torch.cat(outputs))
+        for branch, name in enumerate(("q_tail", "kv_tail", "out_tail")):
+            for i in order:
+                torch.testing.assert_close(
+                    attn.mome.kv_cache[branch][i + 1], getattr(past[i], name)
+                )
