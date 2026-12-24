@@ -174,6 +174,7 @@ def test_packed_pages_and_reorder(monkeypatch, idx):
 
     monkeypatch.setattr(model, "ColumnParallelLinear", Projection)
     monkeypatch.setattr(model, "RowParallelLinear", Projection)
+    monkeypatch.setattr(model, "get_attn_backend", lambda *args, **kwargs: Projection)
     cfg = _config()
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=cfg, dtype=torch.float32),
@@ -186,6 +187,8 @@ def test_packed_pages_and_reorder(monkeypatch, idx):
     for p in ref.parameters():
         p.normal_(0, 0.2)
     attn = model.FlashMLA(config, idx, "attn")
+    monkeypatch.delattr(model, "get_attn_backend")
+    assert attn.get_attn_backend() is Projection
     attn.load_state_dict(ref.state_dict(), strict=True)
     attn.kv_cache = tuple(torch.zeros(9, 4, 1, attn.half) for _ in range(2))
     attn.mome.kv_cache = tuple(

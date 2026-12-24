@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Eager OpenPangu 2.0 Flash with tensor-parallel MLA and distributed MoE."""
 
+from dataclasses import replace
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -92,6 +94,16 @@ class MoMEPages(nn.Module, MambaBase):
     def get_attn_backend(self):
         return MoMEBackend
 
+    def get_kv_cache_spec(self, vllm_config):
+        # Generic MLA padding omits the index key stored in our KV pages.
+        spec = super().get_kv_cache_spec(vllm_config)
+        cfg = vllm_config.model_config.hf_text_config
+        width = cfg.kv_lora_rank + cfg.qk_rope_head_dim + cfg.index_head_dim
+        size = vllm_config.cache_config.block_size * width * self.dtype.itemsize
+        if size < spec.real_page_size_bytes:
+            raise ValueError("Increase block size to fit the MoME state")
+        return replace(spec, page_size_padded=size)
+
     def get_state_shape(self):
         return self.shapes
 
@@ -144,6 +156,7 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         self.prefix = prefix
         self.cfg = cfg
         self.dtype = config.model_config.dtype
+        self.backend = get_attn_backend(128, self.dtype, "auto", use_mla=False)
         self.window = cfg.window_for_layer(idx)
         self.mome = MoMEPages(config, prefix + ".mome")
         self.conv = OpenPanguSlotConv()
@@ -195,7 +208,7 @@ class FlashMLA(nn.Module, AttentionLayerBase):
 
     def get_attn_backend(self):
         # The backend supplies block tables. MLA consumes the packed rows itself.
-        return get_attn_backend(128, self.dtype, "auto", use_mla=False)
+        return self.backend
 
     def get_kv_cache_spec(self, vllm_config):
         args = dict(
