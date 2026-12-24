@@ -12,6 +12,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncsByType,
     get_conv_copy_spec,
+    get_ring_copy_spec,
     get_temporal_copy_spec,
     is_conv_state_dim_first,
 )
@@ -349,7 +350,10 @@ def _copy_mamba_state_block(
     # Temporal state: copy state[bt[src_col + token_bias]] -> state[bt[dst_col]]
     # Body u64 range is partitioned across TEMPORAL_TILES CTAs to keep the
     # SMs filled at small batch.
-    actual_src_block_id = tl.load(block_table_base + src_col + token_bias).to(tl.int64)
+    # Negative width marks a position-indexed ring in a single physical
+    # block. Never index a speculative column or shift its rows.
+    source_col = tl.where(conv_width < 0, src_col, src_col + token_bias)
+    actual_src_block_id = tl.load(block_table_base + source_col).to(tl.int64)
     src_addr = state_base_addr + actual_src_block_id * state_block_stride
     # Use natural block data size (inner_size * elem_size), NOT
     # state_block_stride which is the page stride and can exceed the
@@ -943,8 +947,8 @@ class MambaSpecDecodeGPUContext:
           states, this field is unused (set to 1).
         - state_conv_widths: Conv dimension size for conv states, 0 for temporal states
 
-        The conv vs temporal state type is detected by inspecting the copy function
-        name: functions containing "conv" are treated as conv states.
+        Copy functions select the layout. Positive widths denote shifting
+        conv states, zero denotes temporal states, and -1 denotes rings.
 
         This method is idempotent - it only executes once (guarded by is_initialized
         flag) since the metadata is static after model loading.
@@ -1016,6 +1020,7 @@ class MambaSpecDecodeGPUContext:
                     assert (
                         copy_func is get_conv_copy_spec
                         or copy_func is get_temporal_copy_spec
+                        or copy_func is get_ring_copy_spec
                     ), f"unexpected copy func: {copy_func}"
                     if copy_func is get_conv_copy_spec:
                         if state.dim() != 3:
@@ -1042,7 +1047,9 @@ class MambaSpecDecodeGPUContext:
                         # which gives the correct byte count even when the
                         # state tensor is as_strided with padded page strides
                         # (state_block_stride would be the page size, too big).
-                        self.state_conv_widths[idx] = 0
+                        self.state_conv_widths[idx] = (
+                            -1 if copy_func is get_ring_copy_spec else 0
+                        )
                         self.state_inner_sizes[idx] = (
                             state[0].numel() if state.dim() > 1 else 1
                         )

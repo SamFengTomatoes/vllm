@@ -17,7 +17,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.model_executor.layers.mamba.mamba_utils import get_conv_copy_spec
+from vllm.model_executor.layers.mamba.mamba_utils import get_ring_copy_spec
 from vllm.model_executor.layers.openpangu_v2 import (
     OpenPanguIndexer,
     OpenPanguMHC,
@@ -57,7 +57,23 @@ def _state_shapes(config):
     )
 
 
+def _mome_slots(table, positions, offsets, block_size, width):
+    """Read the scheduled end column on-device on every graph replay."""
+    if offsets is None:
+        last = positions.view(-1, width)[:, -1]
+    else:
+        last = positions.index_select(0, (offsets[1:] - 1).clamp_min(0).long())
+    # Padding and near-limit speculative rows can carry dummy positions.
+    col = last.long() // block_size
+    valid = (col >= 0) & (col < table.size(1))
+    col = col.clamp(0, table.size(1) - 1)
+    ids = table.gather(1, col[:, None]).flatten()
+    return torch.where(valid, ids.clamp_min(0), 0).int().contiguous()
+
+
 class MoMEMetadataBuilder(AttentionMetadataBuilder):
+    align = False
+
     @classmethod
     def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
         extra = vllm_config.additional_config or {}
@@ -69,10 +85,16 @@ class MoMEMetadataBuilder(AttentionMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        if kv_cache_spec.mamba_cache_mode != "none":
-            raise ValueError(
-                "OpenPangu MoME currently requires --no-enable-prefix-caching"
-            )
+        mode = kv_cache_spec.mamba_cache_mode
+        if mode not in ("none", "align"):
+            raise ValueError("OpenPangu MoME supports only none and align")
+        self.align = mode == "align"
+        if self.align and (
+            kv_cache_spec.block_size != vllm_config.cache_config.block_size
+            or kv_cache_spec.num_speculative_blocks
+            or kv_cache_spec.num_prefill_checkpoint_blocks
+        ):
+            raise ValueError("OpenPangu requires aligned pages with in-page drafts")
 
     def build(
         self, common_prefix_len, common_attn_metadata, fast_build=False, **kwargs
@@ -80,7 +102,8 @@ class MoMEMetadataBuilder(AttentionMetadataBuilder):
         # Speculative rows live inside the same physical state page.
         # Keep the persistent block-table view. A copy made outside a captured
         # graph would leave the first batch's slot numbers frozen on replay.
-        return common_attn_metadata.block_table_tensor[:, 0]
+        table = common_attn_metadata.block_table_tensor
+        return table if self.align else table[:, 0]
 
 
 class MoMEBackend(ShortConvAttentionBackend):
@@ -190,6 +213,7 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         self.backend = get_attn_backend(128, self.dtype, "auto", use_mla=False)
         self.window = cfg.window_for_layer(idx)
         self.mome = MoMEPages(config, prefix + ".mome")
+        self.mome_block_size = config.cache_config.block_size
         self.decode_width = getattr(config, "uniform_decode_query_len", 1)
         self.conv = OpenPanguSlotConv()
         self.paged_mla = OpenPanguPagedMLA()
@@ -329,7 +353,13 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         pad = len(x) - count
         x = x[:count]
         positions = positions[:count]
-        slots = meta[self.mome.prefix][:batch].int().contiguous()
+        state_table = meta[self.mome.prefix][:batch]
+        if state_table.ndim == 2:
+            slots = _mome_slots(
+                state_table, positions, offsets, self.mome_block_size, self.decode_width
+            )
+        else:
+            slots = state_table.int().contiguous()
         if graph:
             pos = positions.view(batch, self.decode_width)
             positions = torch.where(slots[:, None] > 0, pos, 0).reshape(-1)
@@ -515,7 +545,7 @@ class OpenPanguV2ForCausalLM(nn.Module, IsHybrid, MixtureOfExperts):
 
     @classmethod
     def get_mamba_state_copy_func(cls):
-        return (get_conv_copy_spec,) * 3
+        return (get_ring_copy_spec,) * 3
 
     def embed_input_ids(self, input_ids):
         return self.model.embed_tokens(input_ids)

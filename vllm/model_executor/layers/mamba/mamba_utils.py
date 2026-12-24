@@ -403,6 +403,17 @@ def get_conv_copy_spec(
     )
 
 
+def get_ring_copy_spec(
+    state: torch.Tensor,
+    block_ids: list[int],
+    cur_block_idx: int,
+    num_accepted_tokens: int,
+) -> MambaCopySpec:
+    """Copy the full ring. Absolute token positions handle draft rejection."""
+    src = state[block_ids[cur_block_idx]]
+    return MambaCopySpec(start_addr=src.data_ptr(), num_elements=src.numel())
+
+
 def get_temporal_copy_spec(
     state: torch.Tensor,
     block_ids: list[int],

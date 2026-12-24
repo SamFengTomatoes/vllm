@@ -159,8 +159,9 @@ def test_decoder_prefill_and_decode():
 
 
 @pytest.mark.parametrize("idx", [0, 1])
+@pytest.mark.parametrize("align", [False, True])
 @torch.no_grad()
-def test_packed_pages_and_reorder(monkeypatch, idx):
+def test_packed_pages_and_reorder(monkeypatch, idx, align):
     from types import SimpleNamespace
 
     import vllm.model_executor.models.openpangu_v2 as model
@@ -180,6 +181,7 @@ def test_packed_pages_and_reorder(monkeypatch, idx):
         model_config=SimpleNamespace(hf_text_config=cfg, dtype=torch.float32),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
         quant_config=None,
+        cache_config=SimpleNamespace(block_size=4),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     torch.manual_seed(7)
@@ -202,6 +204,8 @@ def test_packed_pages_and_reorder(monkeypatch, idx):
     tables = torch.tensor([[4, 1, 7, 2], [8, 3, 5, 6]])
     past = [None, None]
     lengths = [0, 0]
+    slots = [1, 2]
+    state_table = torch.zeros(2, 4, dtype=torch.int32)
     for order, sizes in [([0, 1], [6, 4]), ([1, 0], [3, 2]), ([1, 0], [1, 1])]:
         x = torch.randn(sum(sizes), cfg.hidden_size)
         positions, outputs = [], []
@@ -211,6 +215,16 @@ def test_packed_pages_and_reorder(monkeypatch, idx):
             lengths[i] += len(chunk)
             outputs.append(out)
         offsets = torch.tensor([0, *sizes]).cumsum(0)
+        if align:
+            for i, size in zip(order, sizes):
+                col = (lengths[i] - 1) // 4
+                old = (lengths[i] - size - 1) // 4
+                if old >= 0 and col != old:
+                    new = 6 - sum(slots)
+                    for cache in attn.mome.kv_cache:
+                        cache[new].copy_(cache[slots[i]])
+                    slots[i] = new
+                state_table[i, col] = slots[i]
         context.attn_metadata = {
             "attn": SimpleNamespace(
                 actual_seq_lengths_q=offsets[1:].tolist(),
@@ -218,14 +232,14 @@ def test_packed_pages_and_reorder(monkeypatch, idx):
                 seq_lens_list=[lengths[i] for i in order],
                 block_tables=tables[order],
             ),
-            "attn.mome": torch.tensor(order) + 1,
+            "attn.mome": state_table[order] if align else torch.tensor(order) + 1,
         }
         actual = attn(x, torch.cat(positions))
         torch.testing.assert_close(actual, torch.cat(outputs))
         for branch, name in enumerate(("q_tail", "kv_tail", "out_tail")):
             for i in order:
                 torch.testing.assert_close(
-                    attn.mome.kv_cache[branch][i + 1], getattr(past[i], name)
+                    attn.mome.kv_cache[branch][slots[i]], getattr(past[i], name)
                 )
 
 
