@@ -186,7 +186,10 @@ def test_packed_pages_and_reorder(monkeypatch, idx):
     ref = OpenPanguReferenceMLA(cfg, idx)
     for p in ref.parameters():
         p.normal_(0, 0.2)
-    attn = model.FlashMLA(config, idx, "attn")
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    with set_current_vllm_config(VllmConfig()):
+        attn = model.FlashMLA(config, idx, "attn")
     monkeypatch.delattr(model, "get_attn_backend")
     assert attn.get_attn_backend() is Projection
     attn.load_state_dict(ref.state_dict(), strict=True)
