@@ -49,7 +49,9 @@ def _state_shapes(config):
     if width not in (1, 4):
         raise ValueError("OpenPangu Flash requires zero or three speculative tokens")
     # Keep two raw convolution inputs plus the whole uncommitted verify step.
-    rows = 6 if width == 4 else 2
+    cache = getattr(config, "cache_config", None)
+    all_pages = getattr(cache, "mamba_cache_mode", None) == "all"
+    rows = 6 if width == 4 or all_pages else 2
     return (
         (rows, cfg.q_lora_rank),
         (rows, cfg.kv_lora_rank),
@@ -86,9 +88,11 @@ class MoMEMetadataBuilder(AttentionMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         mode = kv_cache_spec.mamba_cache_mode
-        if mode not in ("none", "align"):
-            raise ValueError("OpenPangu MoME supports only none and align")
-        self.align = mode == "align"
+        if mode not in ("none", "align", "all"):
+            raise ValueError("OpenPangu MoME requires none, align or all")
+        self.align = mode in ("align", "all")
+        if mode == "all" and kv_cache_spec.block_size != 128:
+            raise ValueError("OpenPangu all requires --mamba-block-size 128")
         if self.align and (
             kv_cache_spec.block_size != vllm_config.cache_config.block_size
             or kv_cache_spec.num_speculative_blocks
@@ -214,6 +218,9 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         self.window = cfg.window_for_layer(idx)
         self.mome = MoMEPages(config, prefix + ".mome")
         self.mome_block_size = config.cache_config.block_size
+        self.checkpoint_all = (
+            getattr(config.cache_config, "mamba_cache_mode", None) == "all"
+        )
         self.decode_width = getattr(config, "uniform_decode_query_len", 1)
         self.conv = OpenPanguSlotConv()
         self.paged_mla = OpenPanguPagedMLA()
@@ -354,20 +361,42 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         x = x[:count]
         positions = positions[:count]
         state_table = meta[self.mome.prefix][:batch]
-        if state_table.ndim == 2:
+        if self.checkpoint_all:
+            # Read the preceding committed page and write every touched
+            # column inside the kernel, including speculative crossings.
+            if state_table.ndim != 2 or not paged:
+                raise RuntimeError("OpenPangu all requires paged MLA and a live table")
+            slots = state_table
+        elif state_table.ndim == 2:
             slots = _mome_slots(
                 state_table, positions, offsets, self.mome_block_size, self.decode_width
             )
         else:
             slots = state_table.int().contiguous()
         if graph:
+            live = slots
+            if self.checkpoint_all:
+                live = _mome_slots(
+                    slots, positions, None, self.mome_block_size, self.decode_width
+                )
             pos = positions.view(batch, self.decode_width)
-            positions = torch.where(slots[:, None] > 0, pos, 0).reshape(-1)
+            positions = torch.where(live[:, None] > 0, pos, 0).reshape(-1)
             flags = (positions[:: self.decode_width] > 0).int()
         else:
             flags = (positions[offsets[:-1].long()] > 0).int()
 
         def conv(i, op, t):
+            if self.checkpoint_all:
+                return self.conv(
+                    op,
+                    t.contiguous(),
+                    self.mome.kv_cache[i],
+                    offsets,
+                    slots,
+                    flags,
+                    positions=positions,
+                    block_size=self.mome_block_size,
+                )
             if self.decode_width > 1:
                 return self.conv(
                     op,
@@ -506,6 +535,7 @@ class FlashBackbone(nn.Module):
 
 
 class OpenPanguV2ForCausalLM(nn.Module, IsHybrid, MixtureOfExperts):
+    supports_mamba_prefix_caching = True
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],

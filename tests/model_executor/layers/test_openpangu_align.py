@@ -116,7 +116,7 @@ def test_mode_validation():
     builder = MoMEMetadataBuilder(spec, ["mome"], cfg, torch.device("cpu"))
     assert builder.align
     for key, bad in (
-        ("mamba_cache_mode", "all"),
+        ("mamba_cache_mode", "unknown"),
         ("block_size", 256),
         ("num_speculative_blocks", 3),
         ("num_prefill_checkpoint_blocks", 1),
@@ -124,3 +124,32 @@ def test_mode_validation():
         invalid = SimpleNamespace(**{**vars(spec), key: bad})
         with pytest.raises(ValueError):
             MoMEMetadataBuilder(invalid, ["mome"], cfg, torch.device("cpu"))
+
+
+def test_all_uses_live_table_and_six_rows():
+    from vllm.model_executor.models.openpangu_v2 import _state_shapes
+
+    spec = SimpleNamespace(
+        mamba_cache_mode="all",
+        block_size=128,
+        num_speculative_blocks=0,
+        num_prefill_checkpoint_blocks=0,
+    )
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                q_lora_rank=1024,
+                kv_lora_rank=512,
+                num_attention_heads=48,
+                v_head_dim=128,
+            )
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=4),
+        cache_config=spec,
+    )
+    assert _state_shapes(cfg) == ((6, 1024), (6, 512), (6, 1536))
+    builder = MoMEMetadataBuilder(spec, [], cfg, "cpu")
+    table = torch.tensor([[17, 5, 0], [17, 8, 9]], dtype=torch.int32)
+    assert builder.build(0, SimpleNamespace(block_table_tensor=table)) is table
+    spec.mamba_cache_mode = "align"
+    assert _state_shapes(cfg)[0] == (2, 1024)
