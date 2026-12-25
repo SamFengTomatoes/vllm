@@ -153,3 +153,32 @@ def test_all_uses_live_table_and_six_rows():
     assert builder.build(0, SimpleNamespace(block_table_tensor=table)) is table
     spec.mamba_cache_mode = "align"
     assert _state_shapes(cfg)[0] == (2, 1024)
+
+
+def test_live_admission_does_not_shorten_table_or_lose_warm_suffix():
+    from dataclasses import replace
+
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    spec = MambaSpec(
+        block_size=128,
+        shapes=((6, 512),),
+        dtypes=(torch.bfloat16,),
+        mamba_cache_mode="all",
+        active_checkpoint_blocks=34,
+        page_size_padded=176 * 1024,
+    )
+    cfg = SimpleNamespace(
+        cache_config=SimpleNamespace(mamba_cache_mode="all"),
+        model_config=SimpleNamespace(max_model_len=131072),
+    )
+    assert spec.max_memory_usage_bytes(cfg) == 34 * spec.page_size_bytes
+    assert spec.max_num_blocks_per_req(cfg, 131072) == 1024
+    uncapped = replace(spec, active_checkpoint_blocks=None)
+    assert uncapped.max_memory_usage_bytes(cfg) == 1024 * spec.page_size_bytes
+    assert not spec.is_uniform_with_collection({"other": uncapped})
+    for start in [0, 1, 127, 128, 129, 8192, 65535, 131070]:
+        limit = spec.checkpoint_admission_end(start, 131072)
+        assert limit >= min(131072, start + 4096 + 3)
+        assert limit // 128 - max(0, start - 1) // 128 <= 34
+        assert uncapped.checkpoint_admission_end(start, 131072) == 131072

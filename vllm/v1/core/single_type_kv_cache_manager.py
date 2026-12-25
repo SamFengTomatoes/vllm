@@ -1731,6 +1731,12 @@ class MambaManager(SingleTypeKVCacheManager):
             # and don't schedule it in the current step.
             return self.block_pool.num_gpu_blocks + 1
         if self.mamba_cache_mode != "align":
+            if apply_admission_cap:
+                # The ordinary per-step allocator still receives the exact
+                # request length, including lookahead. Only limit admission.
+                num_tokens = self.kv_cache_spec.checkpoint_admission_end(
+                    total_computed_tokens, num_tokens
+                )
             # Allocate extra `num_speculative_blocks` blocks for
             # speculative decoding (MTP/EAGLE) with linear attention.
             if self.num_speculative_blocks > 0:

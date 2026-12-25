@@ -1004,6 +1004,18 @@ class MambaSpec(KVCacheSpec):
     # False: the state is sharded across TP ranks (e.g. GDN). True: every TP
     # rank holds the full state (e.g. the replicated PLE conv state).
     tp_replicated: bool = False
+    # Opt-in only for kernels that read the latest committed checkpoint,
+    # write all intervening pages, and require no older live states.
+    active_checkpoint_blocks: int | None = None
+
+    def checkpoint_admission_end(self, computed: int, requested: int) -> int:
+        """Bound the live suffix without truncating absolute block indices."""
+        if self.active_checkpoint_blocks is None or self.mamba_cache_mode != "all":
+            return requested
+        first_live = max(0, computed - 1) // self.block_size
+        return min(
+            requested, (first_live + self.active_checkpoint_blocks) * self.block_size
+        )
 
     @property
     def state_content_size_bytes(self) -> int:
@@ -1033,7 +1045,9 @@ class MambaSpec(KVCacheSpec):
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
         if vllm_config.cache_config.mamba_cache_mode == "all":
-            max_model_len = vllm_config.model_config.max_model_len
+            max_model_len = self.checkpoint_admission_end(
+                0, vllm_config.model_config.max_model_len
+            )
             return (
                 cdiv(max_model_len, self.block_size) + self.num_speculative_blocks
             ) * self.page_size_bytes
@@ -1047,12 +1061,11 @@ class MambaSpec(KVCacheSpec):
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
         # Mamba state is replicated across DCP/PCP ranks, never sharded, so
         # no CP scaling applies.
-        if vllm_config.cache_config.mamba_cache_mode == "align":
-            # Block table rows are position-indexed over the full sequence
-            # even though only 2 + num_speculative_blocks state blocks are
-            # resident at a time (earlier states are nulled out by
-            # remove_skipped_blocks), so the row length must cover max_len
-            # rather than max_memory_usage_bytes.
+        if vllm_config.cache_config.mamba_cache_mode == "align" or (
+            self.mamba_cache_mode == "all" and self.active_checkpoint_blocks is not None
+        ):
+            # Block tables retain absolute positions over the full sequence,
+            # even when remove_skipped_blocks has released older states.
             return cdiv(max_len, self.block_size) + self.num_speculative_blocks
         return cdiv(self.max_memory_usage_bytes(vllm_config), self.page_size_bytes)
 
@@ -1066,6 +1079,7 @@ class MambaSpec(KVCacheSpec):
             and spec.prefill_checkpoint_alignment == self.prefill_checkpoint_alignment
             and spec.page_size_bytes == self.page_size_bytes
             and spec.tp_replicated == self.tp_replicated
+            and spec.active_checkpoint_blocks == self.active_checkpoint_blocks
             for spec in kv_cache_specs.values()
         )
 

@@ -35,6 +35,7 @@ from vllm.model_executor.models.openpangu import (
     OpenPanguMoE,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionBackend
@@ -144,7 +145,21 @@ class MoMEPages(nn.Module, MambaBase):
         size = vllm_config.cache_config.block_size * width * self.dtype.itemsize
         if size < spec.real_page_size_bytes:
             raise ValueError("Increase block size to fit the MoME state")
-        return replace(spec, page_size_padded=size, num_speculative_blocks=0)
+        live = None
+        if spec.mamba_cache_mode == "all":
+            # Retain the committed predecessor and every page touched by
+            # in-flight chunks, including any MTP lookahead. Older pages
+            # are released by MambaManager.remove_skipped_blocks.
+            flight = (
+                vllm_config.max_in_flight_tokens + vllm_config.num_speculative_tokens
+            )
+            live = 1 + cdiv(flight, spec.block_size)
+        return replace(
+            spec,
+            page_size_padded=size,
+            num_speculative_blocks=0,
+            active_checkpoint_blocks=live,
+        )
 
     def get_state_shape(self):
         return self.shapes
